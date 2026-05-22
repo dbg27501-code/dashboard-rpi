@@ -1,0 +1,5 @@
+pyopengl
+numpy
+install PyOpenGL_accelerate
+pillow
+pygame
