@@ -19,9 +19,28 @@ from OpenGL.GLU import *
 from PIL import Image
 import numpy as np
 
-pause_for_diag = False
+#conditional for if running on a raspberry pi
+try:
+    import RPi.GPIO as GPIO
+    IS_RPI = True
+except (ImportError, RuntimeError):
+    IS_RPI = False
+    print("GPIO not found. Running in PC Simulation Mode.")
 
+# Pin Definitions
+HOT_LIGHT_PIN = 17 
+OIL_LIGHT_PIN = 27
+
+if IS_RPI:
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setwarnings(False)
+    GPIO.setup(HOT_LIGHT_PIN, GPIO.OUT, initial=GPIO.LOW)
+    GPIO.setup(OIL_LIGHT_PIN, GPIO.OUT, initial=GPIO.LOW)
+
+last_active_codes = "INIT_FORCE_UPDATE" # Force the first comparison to fail
 active_codes_dict = {}
+
+pause_for_diag = False
 
 pygame.font.init()
 diag_font = pygame.font.SysFont('Consolas', 24)
@@ -31,11 +50,16 @@ volt_font = pygame.font.SysFont('Consolas', 48, bold=True)
 live_volt = 12.0 # Default starting voltage
 volt_tex_id = None
 last_volt_val = ""
+last_volt_update = 0
 
 # Global cache to prevent re-rendering every frame
 dtc_tex_id = None
 dtc_tex_size = (0, 0)
-last_active_codes = ""
+
+live_oil = 0.0
+oil_tex_id = None
+oil_tex_size = (0, 0)
+last_oil_val = ""
 
 WINDOW_WIDTH = 1920
 WINDOW_HEIGHT = 440
@@ -49,6 +73,18 @@ elm = None
 live_rpm = 0.0
 live_speed = 0.0
 live_temp = 70.0
+
+left_sweep = 0.0
+right_sweep = 0.0
+temp_sweep = 0.0
+
+# Smoothing Globals
+last_update_time = time.time()
+
+# These store where the needle is ACTUALLY pointing right now
+current_rpm_ptr = 0.0
+current_speed_ptr = 0.0
+current_temp_ptr = 0.0
 
 MAX_SPEED = 120
 
@@ -109,6 +145,25 @@ def update_diagnostic_texture(codes_dict):
     
     # The fix for 32-bit transparency support
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, tex_data)
+
+def update_oil_texture(value):
+    global oil_tex_id
+    # Format as whole number PSI
+    text = f"{int(value)}"
+    
+    # Render in Orange (255, 140, 0)
+    surf = volt_font.render(text, True, (255, 140, 0))
+    w, h = surf.get_size()
+    tex_data = pygame.image.tobytes(surf, "RGBA", True)
+    
+    if oil_tex_id is None:
+        oil_tex_id = glGenTextures(1)
+    
+    glBindTexture(GL_TEXTURE_2D, oil_tex_id)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, tex_data)
+    return (w, h)
 
 def draw_diagnostics():
     if dtc_tex_id is None:
@@ -277,10 +332,15 @@ def load_texture(path):
 # INIT
 # =========================================================
 
+needle_tex_id = None
+
 def init():
 
+    glutSetCursor(GLUT_CURSOR_NONE) # Hides the cursor within the window
+    
     global texture_id
     global patch_texture
+    global needle_tex_id
 
     glClearColor(0.0, 0.0, 0.0, 1.0)
 
@@ -298,6 +358,8 @@ def init():
 
     # Front overlay patch
     patch_texture = load_texture("patch image.png")
+
+    needle_tex_id = load_texture("Needle Final.png")
 
 # =========================================================
 # ROTATE NEEDLE
@@ -333,75 +395,66 @@ def rotate_needle(
 
 def obd_loop():
     global live_volt, live_rpm, live_speed, live_temp, pause_for_diag, last_active_codes
-    global active_codes_dict 
-    
-    diag_counter = 200
-    active_codes_dict = {}
+    global active_codes_dict, live_oil, last_volt_update
+
+    VOLT_INTERVAL = 7
+    diag_counter = 0 # Start at 0
+    loop_count = 0 
 
     while True:
+        current_time = time.time()
         try:
-            # --- 1. DIAGNOSTIC UPDATES (Every 200 cycles) ---
-            if diag_counter >= 200: 
+            # --- 1. DIAGNOSTIC UPDATES (Check codes every 50 loops) ---
+            if diag_counter >= 50: 
                 pause_for_diag = True
-                time.sleep(0.2) # Short settle time before mode 03
-                
-                # Fetch stored trouble codes
+                # Use the existing PID03 in ELM327.py
                 current_codes = elm.PID03() 
                 
-                # Update global dict only if codes changed to save UI cycles
-                code_string = str(sorted(current_codes.keys()))
-                if code_string != last_active_codes:
+                # Check if we actually got something back
+                if current_codes is not None:
                     active_codes_dict = current_codes 
-                    last_active_codes = code_string
                 
                 diag_counter = 0
                 pause_for_diag = False
 
             # --- 2. LIVE GAUGE UPDATES ---
             if not pause_for_diag:
-                # --- RPM ---
-                # Flush buffer to fix the "Off-by-One" / Gauge Swapping issue
-                elm.ELM327.reset_input_buffer() 
+                # RPM & SPEED (High Priority)
                 rpm = elm.DoPID("010C")
-                if isinstance(rpm, (int, float)):
-                    live_rpm = float(rpm)
-                time.sleep(0.02) # Give ELM time to process next command
+                if isinstance(rpm, (int, float)): live_rpm = float(rpm)
 
-                # --- SPEED ---
-                elm.ELM327.reset_input_buffer()
                 speed = elm.DoPID("010D")
-                if isinstance(speed, (int, float)):
-                    live_speed = float(speed)
-                time.sleep(0.02)
+                if isinstance(speed, (int, float)): live_speed = float(speed)
 
-                # --- TEMP ---
-                elm.ELM327.reset_input_buffer()
-                temp = elm.DoPID("0105")
-                if isinstance(temp, (int, float)):
-                    # Convert C to F for the gauge artwork
-                    live_temp = (float(temp) * 1.8) + 32
-                time.sleep(0.02)
+                # TEMP (Medium Priority - Every 4 Loops)
+                if loop_count % 4 == 0:
+                    temp = elm.DoPID("0105")
+                    if isinstance(temp, (int, float)): live_temp = (float(temp) * 1.8) + 32
 
-                # --- VOLTAGE ---
-                elm.ELM327.reset_input_buffer()
-                v_str = elm.GetVoltage()
-                if v_str:
-                    # Sanitize voltage string to prevent non-hex errors
-                    clean_v = "".join(c for c in v_str if c.isdigit() or c == '.')
-                    if clean_v:
+                # OIL (Low Priority - every 15 cycles)
+                if loop_count % 15 == 0:
+                    
+                    oil_raw = elm.DoPID("22115C") 
+                    if isinstance(oil_raw, (int, float)): live_oil = float(oil_raw) * 0.65 
+
+                # VOLTAGE
+                if current_time - last_volt_update >= VOLT_INTERVAL:
+                    v_str = elm.GetVoltage()
+                    if v_str:
+                        clean_v = "".join(c for c in v_str if c.isdigit() or c == '.')
                         try:
                             live_volt = float(clean_v)
-                        except ValueError:
-                            pass
+                            last_volt_update = current_time 
+                        except ValueError: pass
 
             diag_counter += 1
+            loop_count = (loop_count + 1) % 1000
 
         except Exception as e:
             print(f"OBD LOOP ERROR: {e}")
-            pause_for_diag = False # Ensure we never get stuck in diagnostic pause
+            pause_for_diag = False 
 
-        # Polling rate: roughly 20Hz for smooth needle movement
-        time.sleep(0.05)
+        time.sleep(0.005) #
 
 # =========================================================
 # UPDATE
@@ -412,96 +465,39 @@ def obd_loop():
 # =========================================================
 
 def update():
+    global current_rpm_ptr, current_speed_ptr, current_temp_ptr, last_update_time
+    global left_sweep, right_sweep, temp_sweep
 
-    # =============================================
-    # NORMALIZE VALUES
-    # =============================================
+    # Calculate Delta-Time (seconds passed since last frame)
+    now = time.time()
+    dt = now - last_update_time
+    last_update_time = now
 
-    # --- RPM CALIBRATION DATA ---
-    # data_rpm: The raw values coming from OBDSim/Terminal
-    # 0 is start, then your test points at 1000, 2000, 3000, 4000
-    data_rpm = [0.0, 1000.0, 2000.0, 3000.0, 3500, 4000.0, 5000, 7000.0] 
+    # 1. CALCULATE TARGETS (Your existing calibration math)
+    data_rpm = [0.0, 1000.0, 2000.0, 3000.0, 3500, 4000.0, 5000, 7000.0]
+    gauge_rpm_pos = [0.0, 0.14, 0.278, 0.425, 0.5, 0.575, 0.722, 1.0]
+    target_rpm = np.interp(live_rpm, data_rpm, gauge_rpm_pos)
+    
+    target_speed = min(max(live_speed / 120.0, 0.0), 1.0)
+    
+    data_temp = [100.0, 180.0, 220, 235.0]
+    gauge_temp_pos = [0.0, 0.5, 0.75, 1.0]
+    target_temp = np.interp(live_temp, data_temp, gauge_temp_pos)
 
-    # gauge_rpm_pos: Where the needle SHOULD point on the artwork (0.0 to 1.0 scale)
-    # We adjust the input so 1000 data hits the '10' mark, 2000 hits the '20' mark, etc.
-    # Calculation: (Target_Gauge_Value + Offset) / Max_Range
-    gauge_rpm_pos = [
-        0.0,           # 0 data points to 0
-        0.14,        # 1000 data (1000/7000)
-        0.278,        # 2000 data (2000/7000)
-        0.425,        # 3000 data (3000/7000)
-        0.5,
-        0.575,        # 4000 data (4000/7000)
-        0.722,
-        1.0            # 7000 data points to 70 (max)
-    ]
+    # 2. TIME-BASED SMOOTHING ENGINE
+    # LERP_SPEED: 5.0 is smooth/heavy, 10.0 is snappy/light.
+    # Because we use 'dt', this will look the same on PC and Raspberry Pi.
+    lerp_speed = 7.0
+    factor = 1.0 - np.exp(-lerp_speed * dt)
 
-    # --- THE MATH ---
-    # Use interpolation to solve the non-linear scaling
-    rpm_normalized = np.interp(live_rpm, data_rpm, gauge_rpm_pos)
+    current_rpm_ptr += (target_rpm - current_rpm_ptr) * factor
+    current_speed_ptr += (target_speed - current_speed_ptr) * factor
+    current_temp_ptr += (target_temp - current_temp_ptr) * factor
 
-    # Safety clamp
-    rpm_normalized = min(max(rpm_normalized, 0.0), 1.0)
-
-    speed_normalized = min(
-        max(live_speed / 120.0, 0.0),
-        1.0
-    )
-
-    # --- CALIBRATION DATA ---
-    # data_points: The Fahrenheit values you see in your terminal
-    # 100 is the start, 192 is your 'midpoint', 235 is the top
-    data_points = [100.0, 180.0, 220, 235.0] 
-
-    # gauge_positions: Where those values should physically point on the gauge
-    # 0.0 = 'C' mark, 0.59 = '180' label, 1.0 = 'H' mark
-    gauge_positions = [0.0, 0.5, 0.75, 1.0]
-
-    # --- THE MATH ---
-    # This calculates the exact position based on your two segments
-    temp_normalized = np.interp(live_temp, data_points, gauge_positions)
-
-    # Safety clamp to keep the needle within the artwork boundaries
-    temp_normalized = min(max(temp_normalized, 0.0), 1.0)
-
-    # =============================================
-    # CALCULATE SWEEPS
-    # =============================================
-
-    left_sweep = rpm_normalized * left_sweep_range
-
-    right_sweep = speed_normalized * right_sweep_range
-
-    temp_sweep = temp_normalized * temp_sweep_range
-
-    # =============================================
-    # ROTATE NEEDLES
-    # =============================================
-
-    rotate_needle(
-        left_needle_original,
-        left_needle_points,
-        left_pivot_x,
-        left_pivot_y,
-        left_sweep
-    )
-
-    rotate_needle(
-        right_needle_original,
-        right_needle_points,
-        right_pivot_x,
-        right_pivot_y,
-        right_sweep
-    )
-
-    rotate_needle(
-        temp_needle_original,
-        temp_needle_points,
-        temp_pivot_x,
-        temp_pivot_y,
-        temp_sweep
-    )
-
+    # 3. CONVERT TO SWEEPS
+    left_sweep = current_rpm_ptr * left_sweep_range
+    right_sweep = current_speed_ptr * right_sweep_range
+    temp_sweep = current_temp_ptr * temp_sweep_range
 # =========================================================
 # DRAW
 # =========================================================
@@ -534,20 +530,57 @@ def draw_patch():
         glEnable(GL_TEXTURE_2D)
         glEnable(GL_BLEND)
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+        
         glBindTexture(GL_TEXTURE_2D, patch_texture)
         glColor4f(1.0, 1.0, 1.0, 1.0)
         
+        # Settings from old patch implementation
+        patch_w = 0.18
+        patch_h = 0.6
+        patch_x = 0.363
+        patch_y = 0.25
+        
         glBegin(GL_QUADS)
-        glTexCoord2f(0, 0); glVertex2f(0, 0)
-        glTexCoord2f(1, 0); glVertex2f(ASPECT, 0)
-        glTexCoord2f(1, 1); glVertex2f(ASPECT, 1)
-        glTexCoord2f(0, 1); glVertex2f(0, 1)
+        glTexCoord2f(0.0, 0.0); glVertex2f(patch_x, patch_y)
+        glTexCoord2f(1.0, 0.0); glVertex2f(patch_x + patch_w, patch_y)
+        glTexCoord2f(1.0, 1.0); glVertex2f(patch_x + patch_w, patch_y + patch_h)
+        glTexCoord2f(0.0, 1.0); glVertex2f(patch_x, patch_y + patch_h)
         glEnd()
         
         glDisable(GL_BLEND)
 
+def draw_textured_needle(tex_id, px, py, length, width, start_angle, sweep):
+    glEnable(GL_TEXTURE_2D)
+    glEnable(GL_BLEND)
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+    glBindTexture(GL_TEXTURE_2D, tex_id)
+    glColor4f(1.0, 1.0, 1.0, 1.0) # Ensure needle isn't tinted
+
+    glPushMatrix()
+    # 1. Move to the pivot point on the dashboard
+    glTranslatef(px, py, 0) 
+    # 2. Rotate (Convert radians to degrees for OpenGL)
+    rotation_deg = np.degrees(start_angle + sweep)
+    glRotatef(rotation_deg, 0, 0, 1)
+    
+    # Adjust 'x_offset' to pull the needle back over the pivot.
+    # If the needle is too far "out", use a negative number like -0.05
+    x_offset = -0.125 # Tune this value until the rotation is tight
+    hw = width / 2
+    
+    glBegin(GL_QUADS)
+    glTexCoord2f(0, 0); glVertex2f(x_offset, -hw)
+    glTexCoord2f(1, 0); glVertex2f(length + x_offset, -hw)
+    glTexCoord2f(1, 1); glVertex2f(length + x_offset, hw)
+    glTexCoord2f(0, 1); glVertex2f(x_offset, hw)
+    glEnd()
+    
+    glPopMatrix()
+    glDisable(GL_BLEND)
+
 def display():
     global last_volt_val, volt_tex_size, active_codes_dict
+    global left_sweep, right_sweep, temp_sweep
 
     glClear(GL_COLOR_BUFFER_BIT)
     glLoadIdentity()
@@ -562,23 +595,43 @@ def display():
     glTexCoord2f(1.0, 1.0); glVertex2f(ASPECT, 1)
     glTexCoord2f(0.0, 1.0); glVertex2f(0, 1)
     glEnd()
+
+    # 2. Draw Textured Needles
+    # --- RPM NEEDLE ---
+    draw_textured_needle(needle_tex_id, left_pivot_x, left_pivot_y, 
+                        0.67,  # LENGTH (Was 0.425) - Increase this for a longer needle
+                        0.5,   # WIDTH (Was 0.04) - Increase this for a thicker needle
+                        left_start_angle, left_sweep)
+
+    # --- SPEED NEEDLE ---
+    draw_textured_needle(needle_tex_id, right_pivot_x, right_pivot_y, 
+                        0.72,  # LENGTH (Was 0.465)
+                        0.5,   # WIDTH (Was 0.04)
+                        right_start_angle, right_sweep)
+
+    # --- TEMP NEEDLE ---
+    draw_textured_needle(needle_tex_id, temp_pivot_x, temp_pivot_y, 
+                        0.52,   # LENGTH (Was 0.3)
+                        0.5,   # WIDTH (Was 0.03)
+                        temp_start_angle, temp_sweep)
+
+    # 3. Draw Overlays (Re-enable textures for everything else)
+    glEnable(GL_TEXTURE_2D) 
     
-    # --- ADD THIS LINE HERE TO FIX THE WHITE GHOSTING ---
-    glDisable(GL_TEXTURE_2D) 
-
-    # 2. Draw Needles (Now they will be solid red, not white)
-    glColor3f(1.0, 0.0, 0.0)
-    glBegin(GL_QUADS)
-    for p in left_needle_points: glVertex2f(p[0], p[1])
-    for p in right_needle_points: glVertex2f(p[0], p[1])
-    for p in temp_needle_points: glVertex2f(p[0], p[1])
-    glEnd()
-
-    # 3. Draw Overlays
-    #draw_patch() 
+    # Uncommented the patch call to make it appear
+    draw_patch() 
+    
     if volt_tex_id:
         draw_voltage()
+    
+    if oil_tex_id:
+        draw_oil()
+
     draw_diagnostics()
+    
+    # Ensure the overheat warning is called if temp is high
+    if live_temp > 238:
+        draw_overheat_warning()
 
     glutSwapBuffers()
 
@@ -594,14 +647,14 @@ def draw_voltage():
     
     glPushMatrix()
     # Try 0.95 to move it horizontally toward the VOLT label area
-    glTranslatef(0.95, 0.22, 0)
+    glTranslatef(0.605, 0.28, 0)
     
     w, h = volt_tex_size
     glBegin(GL_QUADS)
     glTexCoord2f(0, 0); glVertex2f(0, 0)
-    glTexCoord2f(1, 0); glVertex2f(w/1000.0, 0)
-    glTexCoord2f(1, 1); glVertex2f(w/1000.0, h/1000.0)
-    glTexCoord2f(0, 1); glVertex2f(0, h/1000.0)
+    glTexCoord2f(1, 0); glVertex2f(w/600.0, 0)
+    glTexCoord2f(1, 1); glVertex2f(w/600.0, h/600.0)
+    glTexCoord2f(0, 1); glVertex2f(0, h/600.0)
     glEnd()
     glPopMatrix()
     glDisable(GL_BLEND)
@@ -646,6 +699,27 @@ def draw_overheat_warning():
     glPopMatrix()
     glDisable(GL_BLEND)
 
+def draw_oil():
+    if oil_tex_id is None: return
+    glEnable(GL_TEXTURE_2D)
+    glEnable(GL_BLEND)
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+    glBindTexture(GL_TEXTURE_2D, oil_tex_id)
+    
+    glPushMatrix()
+    # X: 1.15 (Aligned with your new Voltage position)
+    # Y: 0.45 (Shifted up to align with the OIL label)
+    glTranslatef(0.65, 0.665, 0) 
+    
+    w, h = oil_tex_size
+    glBegin(GL_QUADS)
+    glTexCoord2f(0, 0); glVertex2f(0, 0)
+    glTexCoord2f(1, 0); glVertex2f(w/600.0, 0)
+    glTexCoord2f(1, 1); glVertex2f(w/600.0, h/600.0)
+    glTexCoord2f(0, 1); glVertex2f(0, h/600.0)
+    glEnd()
+    glPopMatrix()
+
 # =========================================================
 # TIMER
 # =========================================================
@@ -664,26 +738,36 @@ def timer(value):
 
 
 def idle():
+    global last_volt_val, volt_tex_size
+    global last_oil_val, oil_tex_size
+    global last_active_codes
+    global live_oil, live_volt, active_codes_dict
 
-    global last_volt_val
-    global volt_tex_size
-
-    # Update needle positions
+    # 1. Update needle positions (This MUST run every frame for smooth lerp)
     update()
 
-    # Only rebuild voltage texture if changed
+    # 2. Only rebuild voltage texture if value changed
     current_volt_str = f"{live_volt:.1f}"
-
     if current_volt_str != last_volt_val:
-
         volt_tex_size = update_volt_texture(live_volt)
-
         last_volt_val = current_volt_str
 
-    # Update diagnostics texture
-    update_diagnostic_texture(active_codes_dict)
+    # 3. Only rebuild oil texture if value changed
+    current_oil_str = str(int(live_oil)) 
+    if current_oil_str != last_oil_val:
+        oil_tex_size = update_oil_texture(live_oil)
+        last_oil_val = current_oil_str
 
-    # Force redraw
+    # DIAGNOSTICS FIX:
+    # Convert the current keys to a string to detect a change in codes
+    current_codes_str = str(sorted(active_codes_dict.keys()))
+    
+    # If it's the very first run, force the update
+    if current_codes_str != last_active_codes or last_active_codes == "INIT_FORCE_UPDATE":
+        update_diagnostic_texture(active_codes_dict)
+        last_active_codes = current_codes_str
+        #print(f"Diagnostics Updated: {active_codes_dict}") # Debug to console
+
     glutPostRedisplay()
 
 
@@ -702,18 +786,14 @@ def main():
     glutInit()
 
     glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGBA)
-
-    glutInitWindowSize(
-        WINDOW_WIDTH,
-        WINDOW_HEIGHT
-    )
-
+    
+    # Use the Pi 5's native resolution
+    glutInitWindowSize(WINDOW_WIDTH, WINDOW_HEIGHT) 
     glutCreateWindow(b"OBDII Dashboard")
-
-    # =============================================
-    # INIT OPENGL
-    # =============================================
-
+    
+    # --- ADD THIS LINE ---
+    glutFullScreen() # Tells GLUT to remove borders and cover the taskbar
+    
     init()
 
     # =============================================
@@ -758,4 +838,14 @@ def main():
     glutMainLoop()
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        print(f"Dashboard crashed with error: {e}")
+    finally:
+        # Check if we are on the Pi before trying to clean up
+        if 'IS_RPI' in globals() and IS_RPI:
+            print("Cleaning up GPIO pins...")
+            GPIO.cleanup() #
+        else:
+            print("Closing dashboard on PC.")

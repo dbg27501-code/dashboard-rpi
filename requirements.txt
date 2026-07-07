@@ -2,4 +2,6 @@ pyopengl
 numpy
 install PyOpenGL_accelerate
 pillow
-pygame
+pygame-ce
+rpi-lgpio
+piserial

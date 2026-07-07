@@ -1,2 +1,0 @@
-import ELM327
-elm = ELM327.ELM327()

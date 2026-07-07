@@ -27,7 +27,7 @@ import time
 import serial
 
 
-DEBUG = "ON"
+DEBUG = "OFF"
 
 # Connection to ELM327 device status.
 CONNECT_SUCCESS = 0
@@ -35,10 +35,11 @@ CONNECT_ELM327_FAIL = 1
 CONNECT_CAN_BUS_FAIL = 2
 
 # Serial port constants.
-SERIAL_PORT_NAME = "COM7"
-#SERIAL_PORT_BAUD = 115200
+SERIAL_PORT_NAME = "/dev/ttyUSB0"
+#SERIAL_PORT_NAME = "COM7" #Use if on Windows
+SERIAL_PORT_BAUD = 115200
 #SERIAL_PORT_BAUD = 57600
-SERIAL_PORT_BAUD = 38400
+#SERIAL_PORT_BAUD = 38400
 #SERIAL_PORT_BAUD = 9600
 SERIAL_PORT_TIME_OUT = 7
 SERIAL_LINEFEED_TYPE = b'\r'
@@ -342,6 +343,10 @@ class ELM327:
 
             time.sleep(ELM_RESET_PERIOD)
 
+            # Set Adaptive Timing to 'Aggressive' (AT AT1)
+            if self.InitResult == "":
+                Response = self.GetResponse(b'AT AT1\r') #
+
             # Echo Off, for faster communications.
             Response = self.GetResponse(b'AT E0\r').replace('\r', '')
             #if Response != 'AT E0\nOK\n':
@@ -505,8 +510,16 @@ class ELM327:
 #/**********************************************************************/
     def DoPID(self, PID, FreezeIndex = -1):
         try:
+            # Check if it is a standard registered function (010C, 010D, etc)
             if PID in PidFunctions:
                 Result = PidFunctions[PID](self, FreezeIndex)
+            
+            # NEW: Handle Mode 22 requests (Manufacturer Specific)
+            elif PID.startswith("22"):
+                # Extract the actual PID (everything after '22')
+                sub_pid = PID[2:]
+                Result = self.PID22(sub_pid)
+                
             else:
                 Result = STRING_NOT_IMPLEMENTED
         except Exception as Catch:
@@ -539,7 +552,7 @@ class ELM327:
             
             # Give the ELM327 a tiny moment to actually put data in the buffer
             # Without this, read() might return empty before the car even responds
-            time.sleep(0.05) 
+            #time.sleep(0.05) 
 
             Response = ""
             ReadChar = b''
@@ -1058,7 +1071,7 @@ class ELM327:
         if FreezeIndex == -1:
             Response = self.GetResponse(b'010C\r')
             Response = self.PruneData(Response, 2)
-            print(f"Response: {Response}")
+            #print(f"Response: {Response}")
         else:
             Response = self.GetResponse(bytearray("020C" + "{:02d}".format(FreezeIndex) + "\r", 'UTF-8'))
             Response = self.PruneData(Response, 3)
@@ -1705,7 +1718,7 @@ class ELM327:
         if isinstance(raw_response, bytes):
             raw_response = raw_response.decode('utf-8', errors='ignore')
         
-        print("DEBUG: Mode 03 Raw Response:\n" + raw_response)
+        #print("DEBUG: Mode 03 Raw Response:\n" + raw_response)
         
         # CRITICAL: Use PruneData to combine all lines and remove the '43' headers
         # Mode 03 headers are 1 byte (2 characters: '43')
@@ -1954,6 +1967,22 @@ class ELM327:
 
 # PID090B
 
+# =========================================================
+# MODE 22 - Enhanced Manufacturer Specific PIDs (GM/LBZ)
+# =========================================================
+    def PID22(self, PID_HEX):
+        """Sends a Mode 22 request (e.g., 22115C for Oil Pressure)"""
+        # Formulate the request: "22" + "115C" + carriage return
+        Response = self.GetResponse(bytearray("22" + PID_HEX + "\r", 'UTF-8'))
+        
+        # Prune the data. Mode 22 responses start with '62' (22 + 40 hex)
+        # We prune 3 bytes (header + PID echo) to get to the raw data
+        clean = self.PruneData(Response, 3) 
+        
+        try:
+            return int(clean, 16) if clean.strip() != "" else 0
+        except ValueError:
+            return 0
 
 #/****************************************************************************/
 #/* ODBII MODE 0A - Permanent diagnostic trouble codes (DTCs, Cleared DTCs). */
